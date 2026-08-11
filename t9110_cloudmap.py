@@ -13,6 +13,7 @@ cloud is interpolated with ordinary Kriging (implemented in _kriging_1d).
 """
 
 import os
+import sys
 import struct
 import threading
 from datetime import datetime
@@ -31,7 +32,24 @@ from tkinter import ttk, messagebox, filedialog
 matplotlib.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
 matplotlib.rcParams["axes.unicode_minus"] = False
 
-APP_TITLE = "高温火驱原油着火热动力学特征评价系统"
+APP_TITLE = "高温火驱原油着火热力学特征评价系统"
+
+def _resource_path(rel):
+    """Locate a bundled resource - works for `python t9110_cloudmap.py` and for
+    a PyInstaller --onefile exe (where bundled files unpack into sys._MEIPASS)."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, rel)
+
+
+# School badge shown on the left of the title bar. Bundled into the exe via
+# build.bat --add-data; resolved by _resource_path so it is found in both modes.
+LOGO_PATH = _resource_path("校徽.png")
+# Cloud colour-range floor (°C): when the live temperature spread is below this
+# value the colour axis is padded symmetrically so small differences look calm
+# (smooth); a large spread still maps onto the full ramp (dramatic).
+COLOR_MIN_SPAN = 30.0
+# Target height (px) of the badge inside the title bar.
+LOGO_HEIGHT = 72
 
 # ---- Channel model ----
 # T1..T7 : 7 internal pipe temperatures, single middle row (cloud map source)
@@ -116,10 +134,15 @@ class T9110App:
         self._fullscreen = False
 
         # Communication parameters (editable inline, defaults from spec).
-        self.port_var = tk.StringVar(value="COM3")
+        self.port_var = tk.StringVar(value="COM6")
         self.baud_var = tk.IntVar(value=9600)
         self.slave_var = tk.IntVar(value=1)
         self.interval_var = tk.IntVar(value=2)
+
+        # Display mode for the cloud map: temperature (default) or saturation
+        # (saturation is not yet supported; selecting it shows a notice and
+        # reverts to temperature).
+        self.display_mode = tk.StringVar(value="温度")
 
         # Per-probe channel assignment and enable/disable state.
         self.probe_channel = {lab: tk.IntVar(value=DEFAULT_CHANNEL[lab])
@@ -130,13 +153,13 @@ class T9110App:
         self.values = {lab: None for lab in ALL_LABELS}
         self.other_param_vars = {lab: tk.StringVar(value="0") for lab in OTHER_PARAM_LABELS}
 
-        # Personalized chart state (one channel shown at a time).
+        # Personalized chart state (T1..T7 temperatures drawn together).
         self.history = {lab: [] for lab in ALL_LABELS}
         self.history_start = None
-        self.selected_channel = tk.StringVar(value=ALL_LABELS[0])
 
         self.rendering = False
         self.value_labels = {}
+        self.logo_photo = None      # keep a reference so the badge is not GC'd
 
         self._build_styles()
         self._build_ui()
@@ -165,6 +188,7 @@ class T9110App:
     # ----------------------------------------------------------------- UI
 
     def _build_ui(self):
+        self._build_menu()
         self._build_title()
 
         main = ttk.Frame(self.root)
@@ -189,31 +213,66 @@ class T9110App:
                            foreground="#555", anchor="w")
         status.pack(fill="x", side="bottom", padx=10, pady=(0, 4))
 
+    def _build_menu(self):
+        menubar = tk.Menu(self.root)
+
+        save_menu = tk.Menu(menubar, tearoff=0)
+        save_menu.add_command(label="导出为 Excel (*.xlsx)",
+                              command=lambda: self.on_export("xlsx"))
+        save_menu.add_command(label="导出为 CSV (*.csv)",
+                              command=lambda: self.on_export("csv"))
+        save_menu.add_command(label="导出为 TXT (*.txt)",
+                              command=lambda: self.on_export("txt"))
+        menubar.add_cascade(label="保存", menu=save_menu)
+
+        menubar.add_command(label="配置", command=self.on_open_config)
+        menubar.add_command(label="通道", command=self.on_open_channel)
+        menubar.add_command(label="说明", command=self.on_open_help)
+
+        disp_menu = tk.Menu(menubar, tearoff=0)
+        disp_menu.add_radiobutton(label="温度", value="温度",
+                                  variable=self.display_mode)
+        disp_menu.add_radiobutton(label="饱和度", value="饱和度",
+                                  variable=self.display_mode,
+                                  command=self._on_select_saturation)
+        menubar.add_cascade(label="显示", menu=disp_menu)
+
+        menubar.add_command(label="抓图", command=self.on_snapshot)
+        self.root.config(menu=menubar)
+
     def _build_title(self):
         bar = tk.Frame(self.root, bg=BG)
         bar.pack(fill="x", padx=8, pady=(8, 4))
+        bar.grid_columnconfigure(0, weight=1)
+        bar.grid_columnconfigure(1, weight=1)
+        bar.grid_columnconfigure(2, weight=1)
 
-        title = tk.Label(
-            bar, text=APP_TITLE,
-            bg=BG, fg=TITLE_FG, font=("Microsoft YaHei", 20, "bold"),
-        )
-        title.pack(side="left", padx=(10, 0))
+        # Left: school badge (校徽).
+        try:
+            from PIL import Image, ImageTk
+            img = Image.open(LOGO_PATH)
+            scale = LOGO_HEIGHT / float(img.height)
+            try:
+                resample = Image.Resampling.LANCZOS
+            except AttributeError:                   # Pillow < 9.1
+                resample = Image.LANCZOS
+            img = img.resize((max(1, int(img.width * scale)), LOGO_HEIGHT),
+                             resample)
+            self.logo_photo = ImageTk.PhotoImage(img)
+            tk.Label(bar, image=self.logo_photo, bg=BG).grid(
+                row=0, column=0, sticky="w", padx=(10, 0), pady=2)
+        except Exception:
+            tk.Label(bar, text="[校徽]", bg=BG, fg="#90A4AE",
+                     font=("Microsoft YaHei", 10)).grid(
+                row=0, column=0, sticky="w", padx=(10, 0))
 
-        comm = tk.Frame(bar, bg=BG)
-        comm.pack(side="right", padx=10)
-        tk.Label(comm, text="通讯配置", bg=BG, fg="#444",
-                 font=("Microsoft YaHei", 9, "bold")).grid(row=0, column=0, columnspan=8)
-        fields = [
-            ("端口:", self.port_var, 8),
-            ("波特率:", self.baud_var, 7),
-            ("通讯地址:", self.slave_var, 4),
-            ("刷新(s):", self.interval_var, 4),
-        ]
-        for i, (lab, var, w) in enumerate(fields):
-            tk.Label(comm, text=lab, bg=BG, font=("Microsoft YaHei", 9)).grid(
-                row=1, column=i * 2, sticky="e", padx=(8, 2))
-            tk.Entry(comm, textvariable=var, width=w, font=("Consolas", 9)).grid(
-                row=1, column=i * 2 + 1, padx=(0, 4))
+        # Center: software title.
+        tk.Label(bar, text=APP_TITLE, bg=BG, fg=TITLE_FG,
+                 font=("Microsoft YaHei", 20, "bold")).grid(
+            row=0, column=1, pady=4)
+
+        # Right: intentionally left blank (reserved for future use).
+        tk.Label(bar, text="", bg=BG).grid(row=0, column=2)
 
     # ---- Left: parameters + probe config ----
 
@@ -237,8 +296,6 @@ class T9110App:
             self.value_labels[label] = val
         base.grid_columnconfigure(1, weight=1)
 
-        self._build_probe_panel(left)
-
         other = ttk.LabelFrame(left, text="其他参数", style="Panel.TLabelframe")
         other.pack(fill="x", pady=(0, 6))
         for r, label in enumerate(OTHER_PARAM_LABELS):
@@ -251,29 +308,192 @@ class T9110App:
                                                  columnspan=2, pady=5)
         other.grid_columnconfigure(1, weight=1)
 
-    def _build_probe_panel(self, parent):
-        # Functional area: assign each probe to a Modbus channel and toggle it
-        # on/off. A disabled temperature probe is filled in by Kriging.
-        cfg = ttk.LabelFrame(parent, text="探头配置（通道映射 / 开关）",
-                             style="Panel.TLabelframe")
-        cfg.pack(fill="x", pady=(0, 6))
+    # ---- Menu actions ----
+
+    def on_open_config(self):
+        # Communication parameters, moved out of the left panel into this menu
+        # sub-window. Edited on temporary copies; 应用 writes them back live.
+        win = tk.Toplevel(self.root)
+        win.title("通讯配置")
+        win.transient(self.root)
+        win.grab_set()
+        win.configure(bg=BG)
+        win.resizable(False, False)
+
+        ttk.Label(win, text="设置与 T9110 记录仪的串口通讯参数。",
+                  style="Page.TLabel").pack(padx=12, pady=(10, 6))
+
+        body = ttk.Frame(win)
+        body.pack(padx=12, pady=4)
+        tmp = {
+            "port": tk.StringVar(value=self.port_var.get()),
+            "baud": tk.IntVar(value=self.baud_var.get()),
+            "slave": tk.IntVar(value=self.slave_var.get()),
+            "interval": tk.IntVar(value=self.interval_var.get()),
+        }
+        rows = [("端口:", tmp["port"]), ("波特率:", tmp["baud"]),
+                ("通讯地址:", tmp["slave"]), ("刷新(s):", tmp["interval"])]
+        for r, (lab, var) in enumerate(rows):
+            ttk.Label(body, text=lab).grid(row=r, column=0, sticky="e",
+                                           padx=(8, 2), pady=3)
+            tk.Entry(body, textvariable=var, width=12,
+                     font=("Consolas", 9)).grid(row=r, column=1, padx=2, pady=3,
+                                                sticky="ew")
+
+        btns = tk.Frame(win, bg=BG)
+        btns.pack(fill="x", padx=12, pady=(6, 12))
+        tk.Button(btns, text="取消", width=8,
+                  command=win.destroy).pack(side="left", padx=4)
+        tk.Button(btns, text="应用", width=8, bg=ACCENT, fg="white",
+                  command=lambda: self._apply_config(tmp, win)
+                  ).pack(side="right", padx=4)
+
+        self._center_window(win)
+
+    def _apply_config(self, tmp, win):
+        self.port_var.set(tmp["port"].get())
+        self.baud_var.set(tmp["baud"].get())
+        self.slave_var.set(tmp["slave"].get())
+        self.interval_var.set(tmp["interval"].get())
+        win.destroy()
+        self.status_var.set("通讯配置已应用")
+
+    def on_open_channel(self):
+        # Sub-window holding the probe config moved out of the main left panel.
+        win = tk.Toplevel(self.root)
+        win.title("通道配置（探头映射 / 开关）")
+        win.transient(self.root)
+        win.grab_set()
+        win.configure(bg=BG)
+        win.resizable(False, False)
+
+        ttk.Label(
+            win,
+            text="为每个探头分配 Modbus 通道并选择是否启用（关闭的测温探头将由克里金插值自动补全）。",
+            style="Page.TLabel", wraplength=460,
+        ).pack(padx=12, pady=(10, 6))
+
+        body = ttk.Frame(win)
+        body.pack(padx=12, pady=4)
+        # Temporary copies so 取消 leaves the live config untouched.
+        tmp_ch = {lab: tk.IntVar(value=self.probe_channel[lab].get())
+                  for lab in ALL_LABELS}
+        tmp_en = {lab: tk.BooleanVar(value=self.probe_enabled[lab].get())
+                  for lab in ALL_LABELS}
         for c, head in enumerate(("点位", "通道", "启用")):
-            ttk.Label(cfg, text=head, font=("Microsoft YaHei", 9, "bold")).grid(
-                row=0, column=c, padx=6, pady=(4, 2))
+            ttk.Label(body, text=head,
+                      font=("Microsoft YaHei", 9, "bold")).grid(
+                row=0, column=c, padx=8, pady=(2, 4))
         for r, label in enumerate(ALL_LABELS, start=1):
-            ttk.Label(cfg, text=f"{label}  {PROBE_DISPLAY[label]}").grid(
-                row=r, column=0, sticky="w", padx=6, pady=1)
-            tk.Spinbox(cfg, from_=1, to=64, width=4, font=("Consolas", 9),
-                       textvariable=self.probe_channel[label]).grid(
-                row=r, column=1, padx=6, pady=1)
-            tk.Checkbutton(cfg, variable=self.probe_enabled[label], bg=PANEL_BG,
-                           activebackground=PANEL_BG,
-                           command=self._on_probe_config_changed).grid(
-                row=r, column=2, padx=6, pady=1)
+            ttk.Label(body, text=f"{label}  {PROBE_DISPLAY[label]}").grid(
+                row=r, column=0, sticky="w", padx=8, pady=1)
+            tk.Spinbox(body, from_=1, to=64, width=4, font=("Consolas", 9),
+                       textvariable=tmp_ch[label]).grid(
+                row=r, column=1, padx=8, pady=1)
+            tk.Checkbutton(body, variable=tmp_en[label], bg=PANEL_BG,
+                           activebackground=PANEL_BG).grid(
+                row=r, column=2, padx=8, pady=1)
+
+        btns = tk.Frame(win, bg=BG)
+        btns.pack(fill="x", padx=12, pady=(6, 12))
+        tk.Button(btns, text="取消", width=8,
+                  command=win.destroy).pack(side="left", padx=4)
+        tk.Button(btns, text="应用", width=8, bg=ACCENT, fg="white",
+                  command=lambda: self._apply_channel(tmp_ch, tmp_en, win)
+                  ).pack(side="right", padx=4)
+
+        self._center_window(win)
+
+    def _apply_channel(self, tmp_ch, tmp_en, win):
+        for lab in ALL_LABELS:
+            self.probe_channel[lab].set(tmp_ch[lab].get())
+            self.probe_enabled[lab].set(tmp_en[lab].get())
+        self._on_probe_config_changed()
+        win.destroy()
+        self.status_var.set("通道配置已应用")
+
+    def on_open_help(self):
+        win = tk.Toplevel(self.root)
+        win.title("软件使用说明")
+        win.transient(self.root)
+        win.grab_set()
+        win.configure(bg=BG)
+
+        txt = tk.Text(win, width=68, height=24, wrap="word",
+                      font=("Microsoft YaHei", 10), padx=14, pady=12,
+                      relief="flat", bg=PANEL_BG, borderwidth=0)
+        txt.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+        help_text = (
+            "【软件简介】\n"
+            "高温火驱原油着火热力学特征评价系统，基于虹润 T9110 无纸记录仪与 K 型热电偶，"
+            "通过 RS485 / Modbus RTU 实时采集温度与压力，并用克里金插值生成管道温度云图。\n\n"
+            "【基本操作】\n"
+            "1. 在左侧『通讯配置』中确认端口（默认 COM6）、波特率、通讯地址与刷新间隔。\n"
+            "2. 点击菜单『通道』，为每个探头分配 Modbus 通道并勾选启用；关闭的测温探头由克里金插值自动补全。\n"
+            "3. 点击云图区『开始渲染』，按钮置灰，实时云图与曲线开始刷新；『停止渲染』可暂停。\n"
+            "4. 个性化展示区单选某个通道，查看其数值随时间的变化曲线。\n\n"
+            "【菜单说明】\n"
+            "• 保存：将当前实时数据导出为 Excel / CSV / TXT。\n"
+            "• 通道：打开探头通道配置子窗口（取消 / 应用）。\n"
+            "• 说明：本使用说明窗口。\n"
+            "• 显示：切换温度或饱和度显示（饱和度当前暂不支持）。\n"
+            "• 抓图：将当前界面保存为 PNG 图片。\n\n"
+            "【通道映射（默认）】\n"
+            "T1–T7：管道内 7 点温度（云图数据源）；T8：管壁温度；P1：注入压力；P2：产出压力。\n"
+            "通道 n 的实时值读取自输入寄存器 2(n-1)（功能码 04，每通道 2 寄存器，"
+            "32 位 IEEE754 浮点，字交换 CD AB）。\n\n"
+            "【提示】\n"
+            "当所有已启用通道均读取失败时，将弹出通讯异常提示，请检查端口 / 波特率 / 通讯地址是否正确。"
+        )
+        txt.insert("1.0", help_text)
+        txt.config(state="disabled")
+
+        tk.Button(win, text="知晓", width=10, bg=ACCENT, fg="white",
+                  command=win.destroy).pack(side="right", padx=14, pady=(4, 12))
+        self._center_window(win)
+
+    def _on_select_saturation(self):
+        messagebox.showinfo("提示", "当前实验暂不支持饱和度显示。")
+        self.display_mode.set("温度")
+
+    def on_snapshot(self):
+        path = filedialog.asksaveasfilename(
+            title="保存界面截图", defaultextension=".png",
+            initialfile="T9110_snapshot_"
+            + datetime.now().strftime("%Y%m%d_%H%M%S") + ".png",
+            filetypes=[("PNG 图片", "*.png")])
+        if not path:
+            return
+        try:
+            from PIL import ImageGrab
+        except ImportError:
+            messagebox.showerror("缺少依赖",
+                                 "抓图需要 Pillow，请执行：\npip install Pillow")
+            return
+        self.root.update_idletasks()
+        x = self.root.winfo_rootx()
+        y = self.root.winfo_rooty()
+        w = self.root.winfo_width()
+        h = self.root.winfo_height()
+        try:
+            ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True).save(path)
+        except Exception as e:
+            messagebox.showerror("抓图失败", str(e))
+            return
+        self.status_var.set("截图已保存：" + os.path.basename(path))
+
+    def _center_window(self, win):
+        win.update_idletasks()
+        sw, sh = win.winfo_width(), win.winfo_height()
+        gx = (win.winfo_screenwidth() - sw) // 2
+        gy = (win.winfo_screenheight() - sh) // 2
+        win.geometry(f"+{gx}+{gy}")
 
     def _on_probe_config_changed(self):
-        # Reflect enable/disable immediately (grey markers, refilled cloud).
+        # Reflect enable/disable immediately (grey markers, refilled cloud) and
+        # drop any stopped channel from the personalized curve right away.
         self._draw_device(with_cloud=self.rendering)
+        self._render_personalized()
 
     # ---- Center: pipe cloud map ----
 
@@ -306,33 +526,19 @@ class T9110App:
                                style="Panel.TLabelframe")
         right.grid(row=1, column=0, sticky="nsew")
 
-        top = tk.Frame(right, bg=PANEL_BG)
-        top.pack(fill="x", padx=6, pady=(6, 2))
-        ttk.Button(top, text="导出数据", command=self.on_export,
-                   style="Accent.TButton").pack(side="right", padx=6)
-
-        # Single row of channel buttons - only one channel's curve at a time.
-        chan_frame = tk.Frame(top, bg=PANEL_BG)
-        chan_frame.pack(side="left", fill="x", expand=True)
-        for label in ALL_LABELS:
-            rb = tk.Radiobutton(
-                chan_frame, text=label, value=label, variable=self.selected_channel,
-                bg=PANEL_BG, fg=CURVE_COLORS[label], selectcolor="#BBDEFB",
-                font=("Microsoft YaHei", 8, "bold"), command=self._render_personalized,
-                indicatoron=False, width=4, relief="raised", bd=1,
-            )
-            rb.pack(side="left", padx=1)
-
-        self.curve_fig = Figure(figsize=(5, 4.2), dpi=100, facecolor=PANEL_BG)
+        # Canvas fills the whole panel - no header text or export button here
+        # (export lives in the 保存 menu). Larger figure + tight margins give
+        # the T1-T7 curves as much room as possible.
+        self.curve_fig = Figure(figsize=(6.5, 4.8), dpi=100, facecolor=PANEL_BG)
         self.curve_ax = self.curve_fig.add_subplot(111)
         self._draw_curve_placeholder()
         self.curve_canvas = FigureCanvasTkAgg(self.curve_fig, master=right)
-        self.curve_canvas.get_tk_widget().pack(fill="both", expand=True, padx=6, pady=4)
+        self.curve_canvas.get_tk_widget().pack(fill="both", expand=True, padx=4, pady=4)
 
     def _draw_curve_placeholder(self):
         self.curve_ax.clear()
         self.curve_ax.text(0.5, 0.5,
-                           "开始渲染后显示各通道数值随时间变化曲线",
+                           "开始渲染后显示 T1–T7 温度随时间变化曲线",
                            ha="center", va="center", fontsize=10, color="gray",
                            transform=self.curve_ax.transAxes)
         self.curve_ax.set_xticks([])
@@ -394,7 +600,10 @@ class T9110App:
             return np.full_like(xq, vs[0])
 
         span = xs.max() - xs.min()
-        a = span if span > 0 else 1.0          # correlation range
+        # Correlation range set a bit beyond the total span so neighbouring
+        # probes blend gently - smooth transitions between close temperatures,
+        # while steep gradients between distant probes are still resolved.
+        a = span * 1.3 if span > 0 else 1.0    # correlation range
         nugget = 1e-6
 
         def vario(h):
@@ -500,9 +709,14 @@ class T9110App:
         Zi = np.tile(line, (2, 1))               # column-constant field
 
         vmin, vmax = float(vs.min()), float(vs.max())
-        if vmin == vmax:
-            vmin -= 1
-            vmax += 1
+        # Colour-range floor: a small temperature spread is padded symmetrically
+        # so it occupies only a narrow slice of the ramp (smooth / calm); a
+        # large spread keeps the full dramatic range. This is what stops two
+        # close probes from showing a big colour jump.
+        if (vmax - vmin) < COLOR_MIN_SPAN:
+            mid = (vmin + vmax) / 2.0
+            vmin = mid - COLOR_MIN_SPAN / 2.0
+            vmax = mid + COLOR_MIN_SPAN / 2.0
 
         im = ax.imshow(Zi, extent=[bx, bx + bw, by, by + bh], origin="lower",
                        aspect="auto", cmap="jet", vmin=vmin, vmax=vmax,
@@ -546,20 +760,28 @@ class T9110App:
             self.curve_canvas.draw()
             return
 
-        label = self.selected_channel.get()
-        series = self.history.get(label, [])
-        if series:
+        drawn = False
+        for label in PIPE_TEMP_LABELS:            # T1..T7 temperatures only
+            if not self.probe_enabled[label].get():
+                continue                          # channel stopped -> not shown
+            series = self.history.get(label, [])
+            if not series:
+                continue
             ts = [p[0] for p in series]
             ys = [p[1] for p in series]
-            ax.plot(ts, ys, color=CURVE_COLORS[label], linewidth=1.6)
-            ax.set_title(f"通道 {label}", fontsize=10, fontweight="bold")
+            ax.plot(ts, ys, color=CURVE_COLORS[label], linewidth=2.2, label=label)
+            drawn = True
+
+        if drawn:
+            ax.set_title("T1–T7 温度随时间变化", fontsize=10, fontweight="bold")
+            ax.legend(loc="best", fontsize=8, ncol=2)
         else:
-            ax.text(0.5, 0.5, f"通道 {label} 暂无数据",
+            ax.text(0.5, 0.5, "暂无可显示的通道数据",
                     ha="center", va="center", fontsize=10, color="gray",
                     transform=ax.transAxes)
 
         ax.set_xlabel("时间 / mins")
-        ax.set_ylabel("对应值")
+        ax.set_ylabel("温度 / °C")
         ax.grid(True, alpha=0.3)
         self.curve_fig.tight_layout()
         self.curve_canvas.draw()
@@ -660,26 +882,35 @@ class T9110App:
         messagebox.showerror("通讯错误", str(error))
         self.status_var.set(f"错误：{error}")
 
-    def on_export(self):
-        try:
-            from openpyxl import Workbook
-        except ImportError:
-            messagebox.showerror(
-                "缺少依赖",
-                "导出 Excel 需要 openpyxl，请先执行：\npip install openpyxl")
-            return
-
+    def on_export(self, fmt="xlsx"):
+        fmt = fmt.lower()
         if all(len(s) == 0 for s in self.history.values()):
             messagebox.showwarning("无数据", "当前没有可导出的实时数据。")
             return
 
-        default = "T9110_data_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".xlsx"
+        ext = {"xlsx": ".xlsx", "csv": ".csv", "txt": ".txt"}[fmt]
+        kind = {"xlsx": "Excel", "csv": "CSV", "txt": "TXT"}[fmt]
+        default = "T9110_data_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ext
         path = filedialog.asksaveasfilename(
-            title="导出数据", defaultextension=".xlsx",
-            initialfile=default, filetypes=[("Excel", "*.xlsx")])
+            title=f"导出数据 ({kind})", defaultextension=ext,
+            initialfile=default, filetypes=[(kind, "*" + ext)])
         if not path:
             return
+        try:
+            if fmt == "xlsx":
+                self._export_xlsx(path)
+            else:
+                # CSV uses commas; TXT uses tab columns - both are UTF-8-BOM
+                # (Excel-friendly) with one block per channel.
+                self._export_text(path, "," if fmt == "csv" else "\t")
+        except Exception as e:
+            messagebox.showerror("导出失败", str(e))
+            return
+        self.status_var.set("已导出：" + os.path.basename(path))
+        messagebox.showinfo("导出成功", "数据已导出到：\n" + path)
 
+    def _export_xlsx(self, path):
+        from openpyxl import Workbook
         wb = Workbook()
         wb.remove(wb.active)
         for label in ALL_LABELS:
@@ -687,16 +918,32 @@ class T9110App:
             ws.append(["时间 (mins)", "数值"])
             for t_min, v in self.history[label]:
                 ws.append([round(t_min, 4), v])
-        try:
-            wb.save(path)
-        except Exception as e:
-            messagebox.showerror("导出失败", str(e))
-            return
-        self.status_var.set("已导出：" + os.path.basename(path))
-        messagebox.showinfo("导出成功", "数据已导出到：\n" + path)
+        wb.save(path)
+
+    def _export_text(self, path, delim):
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            for label in ALL_LABELS:
+                f.write(f"{label}  ({PROBE_DISPLAY[label]})\n")
+                f.write(f"时间(mins){delim}数值\n")
+                for t_min, v in self.history[label]:
+                    f.write(f"{t_min:.4f}{delim}{v}\n")
+                f.write("\n")
 
 
 def main():
+    # Declare per-process DPI awareness BEFORE creating the Tk root. On High-DPI
+    # / scaled Windows displays this makes window coordinates match physical
+    # pixels, so a full-window screen capture (抓图) grabs the whole window
+    # instead of only its top-left corner.
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)   # Win 8.1+
+        except (AttributeError, OSError):
+            ctypes.windll.user32.SetProcessDPIAware()        # older fallback
+    except Exception:
+        pass
+
     root = tk.Tk()
     T9110App(root)
     root.mainloop()

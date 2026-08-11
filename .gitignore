@@ -3,3 +3,6 @@ dist/
 *.spec
 __pycache__/
 *.pyc
+
+# captured screenshots (抓图 output)
+T9110_snapshot_*.png
