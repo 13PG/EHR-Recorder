@@ -15,6 +15,7 @@ pyinstaller --onefile --windowed --name T9110_CloudMap ^
     --hidden-import=scipy.interpolate ^
     --hidden-import=matplotlib.backends.backend_tkagg ^
     --hidden-import=openpyxl ^
+    --add-data "校徽.png;." ^
     t9110_cloudmap.py
 echo.
 
