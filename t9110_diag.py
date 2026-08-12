@@ -27,7 +27,7 @@ print("=" * 60)
 print("\n[1] Read registers 0x0000 - 0x0009 (FC=03 Holding Registers)")
 print("-" * 60)
 try:
-    result = client.read_holding_registers(address=0x0000, count=10, device_id=SLAVE_ID)
+    result = client.read_holding_registers(address=0x0000, count=10, slave=SLAVE_ID)
     if not result.isError():
         for i, val in enumerate(result.registers):
             signed = val if val < 32768 else val - 65536
@@ -40,7 +40,7 @@ except Exception as e:
 print("\n[2] Read registers 0x0000 - 0x0009 (FC=04 Input Registers)")
 print("-" * 60)
 try:
-    result = client.read_input_registers(address=0x0000, count=10, device_id=SLAVE_ID)
+    result = client.read_input_registers(address=0x0000, count=10, slave=SLAVE_ID)
     if not result.isError():
         for i, val in enumerate(result.registers):
             signed = val if val < 32768 else val - 65536
@@ -53,7 +53,7 @@ except Exception as e:
 print("\n[3] Try float32 decode from reg 0-1 (FC=03)")
 print("-" * 60)
 try:
-    result = client.read_holding_registers(address=0x0000, count=2, device_id=SLAVE_ID)
+    result = client.read_holding_registers(address=0x0000, count=2, slave=SLAVE_ID)
     if not result.isError():
         r = result.registers
         print(f"  Raw: [{r[0]} (0x{r[0]:04X}), {r[1]} (0x{r[1]:04X})]")
@@ -70,7 +70,7 @@ print("\n[4] Try common alternate addresses (FC=03)")
 print("-" * 60)
 for addr in [0x0064, 0x03E8, 0x1000, 0x2000, 0x0100]:
     try:
-        result = client.read_holding_registers(address=addr, count=2, device_id=SLAVE_ID)
+        result = client.read_holding_registers(address=addr, count=2, slave=SLAVE_ID)
         if not result.isError():
             r = result.registers
             signed0 = r[0] if r[0] < 32768 else r[0] - 65536
