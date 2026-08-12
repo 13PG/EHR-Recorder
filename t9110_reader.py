@@ -43,7 +43,7 @@ def read_channel1(client):
     result = client.read_input_registers(
         address=CH1_REGISTER,
         count=REGISTER_COUNT,
-        device_id=SLAVE_ID,
+        slave=SLAVE_ID,
     )
     if result.isError():
         raise Exception(f"Modbus error: {result}")

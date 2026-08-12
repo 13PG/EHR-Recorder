@@ -560,7 +560,7 @@ class T9110App:
     def _read_channel(self, client, ch):
         addr = 2 * (ch - 1)
         result = client.read_input_registers(
-            address=addr, count=2, device_id=self.slave_var.get()
+            address=addr, count=2, slave=self.slave_var.get()
         )
         if result.isError():
             raise IOError(f"CH{ch} error: {result}")
